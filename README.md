@@ -1,8 +1,9 @@
-# nixosmanager
+<p align="center">
+  <img width="256" height="256" src="./assets/tms-logo.png" />
+</p>
+<h1 align="center">nixosmanager, NixOS manager CLI</h1>
 
-NixOS Manager CLI
-
-## Overview
+## About
 
 This project is a Go-based NixOS manager with a Bubble Tea TUI and Kong CLI parsing. Hosts are loaded dynamically from `hosts.conf`, so you can add new machines without recompiling.
 
