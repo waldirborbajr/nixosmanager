@@ -1,0 +1,2 @@
+# nixosmanager
+NisOS Manager CLI
