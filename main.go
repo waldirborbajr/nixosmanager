@@ -34,11 +34,16 @@ var (
 
 const gitDefaultBranch = "main"
 
+type hostEntry struct {
+	Key   string
+	Label string
+}
+
 type NixOSManager struct {
 	NIXOSDir   string
 	Host       string
 	Branch     string
-	flakeAttrs []string
+	flakeAttrs []hostEntry
 }
 
 func NewNixOSManager() *NixOSManager {
@@ -52,10 +57,42 @@ func NewNixOSManager() *NixOSManager {
 			dir = filepath.Dir(ex)
 		}
 	}
-	return &NixOSManager{
-		NIXOSDir:   dir,
-		flakeAttrs: []string{"m2utm", "dell", "macbook2011"},
+
+	manager := &NixOSManager{NIXOSDir: dir}
+	manager.flakeAttrs = manager.loadHosts()
+	if len(manager.flakeAttrs) == 0 {
+		manager.flakeAttrs = []hostEntry{{Key: "m2utm", Label: "m2utm"}, {Key: "dell", Label: "dell"}, {Key: "macbook2011", Label: "macbook2011"}}
 	}
+	return manager
+}
+
+func (m *NixOSManager) loadHosts() []hostEntry {
+	path := filepath.Join(m.NIXOSDir, "hosts.conf")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+
+	lines := strings.Split(string(data), "\n")
+	var hosts []hostEntry
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.TrimSpace(parts[0])
+		label := strings.TrimSpace(parts[1])
+		label = strings.Trim(label, "\"'")
+		if key == "" || label == "" {
+			continue
+		}
+		hosts = append(hosts, hostEntry{Key: key, Label: label})
+	}
+	return hosts
 }
 
 func clearScreen() {
@@ -155,7 +192,23 @@ func (m *NixOSManager) runSelection(title string, options []string) string {
 }
 
 func (m *NixOSManager) promptHost() string {
-	return m.runSelection("Escolha o host", m.flakeAttrs)
+	hosts := m.flakeAttrs
+	if len(hosts) == 0 {
+		hosts = []hostEntry{{Key: "m2utm", Label: "m2utm"}, {Key: "dell", Label: "dell"}, {Key: "macbook2011", Label: "macbook2011"}}
+	}
+
+	labels := make([]string, len(hosts))
+	for i, host := range hosts {
+		labels[i] = host.Label
+	}
+
+	selected := m.runSelection("Escolha o host", labels)
+	for _, host := range hosts {
+		if host.Label == selected {
+			return host.Key
+		}
+	}
+	return ""
 }
 
 // ==================== Git ====================
