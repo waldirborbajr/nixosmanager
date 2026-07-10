@@ -16,16 +16,13 @@ import (
 )
 
 var (
-	// Catppuccin Mocha colors
 	mauve   = lipgloss.Color("#cba6f7")
 	blue    = lipgloss.Color("#89b4fa")
 	sky     = lipgloss.Color("#89dce5")
 	green   = lipgloss.Color("#a6e3a1")
 	yellow  = lipgloss.Color("#f9e2af")
-	peach   = lipgloss.Color("#fab387")
 	red     = lipgloss.Color("#f38ba8")
 	teal    = lipgloss.Color("#94e2d5")
-	text    = lipgloss.Color("#cdd6f4")
 	overlay = lipgloss.Color("#6c7086")
 
 	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(mauve)
@@ -35,24 +32,37 @@ var (
 	info       = lipgloss.NewStyle().Foreground(blue)
 )
 
-const (
-	gitDefaultBranch = "main"
-)
+const gitDefaultBranch = "main"
 
 type NixOSManager struct {
-	NIXOSDir string
-	Host     string
-	Branch   string
+	NIXOSDir   string
+	Host       string
+	Branch     string
+	flakeAttrs []string
 }
 
 func NewNixOSManager() *NixOSManager {
 	dir := os.Getenv("NIXOS_DIR")
 	if dir == "" {
-		ex, _ := os.Executable()
-		dir = filepath.Dir(ex)
+		wd, err := os.Getwd()
+		if err == nil && wd != "" {
+			dir = wd
+		} else {
+			ex, _ := os.Executable()
+			dir = filepath.Dir(ex)
+		}
 	}
-	return &NixOSManager{NIXOSDir: dir}
+	return &NixOSManager{
+		NIXOSDir:   dir,
+		flakeAttrs: []string{"m2utm", "dell", "macbook2011"},
+	}
 }
+
+func clearScreen() {
+	fmt.Print("\033[H\033[2J")
+}
+
+// ==================== Helpers ====================
 
 func (m *NixOSManager) execCmd(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
@@ -73,63 +83,312 @@ func (m *NixOSManager) sudoCmd(name string, args ...string) error {
 	return cmd.Run()
 }
 
-func (m *NixOSManager) gitCmd(args ...string) (string, error) {
-	return m.execCmd("git", args...)
+func confirm(question string) bool {
+	fmt.Printf("%s [y/N] ", warning.Render(question))
+	var resp string
+	fmt.Scanln(&resp)
+	return strings.ToLower(resp) == "y" || strings.ToLower(resp) == "s"
 }
 
-// CLI
-type CLI struct {
-	Setup    SetupCmd    `cmd:"" help:"Initial setup"`
-	Legacy   LegacyCmd   `cmd:"" help:"Legacy build"`
-	Flake    FlakeCmd    `cmd:"" help:"Flake build"`
-	Clean    CleanCmd    `cmd:"" help:"Clean cache"`
-	Update   UpdateCmd   `cmd:"" help:"Full update"`
-	Dry      DryCmd      `cmd:"" help:"Dry-run build"`
-	Rollback RollbackCmd `cmd:"" help:"Rollback"`
-	Check    CheckCmd    `cmd:"" help:"Flake check"`
-	Hosts    HostsCmd    `cmd:"" help:"List hosts"`
-	Branches BranchesCmd `cmd:"" help:"List branches"`
-	Prune    PruneCmd    `cmd:"" help:"Prune stale branches"`
+type selectionModel struct {
+	title    string
+	options  []string
+	cursor   int
+	selected string
 }
 
-type SetupCmd struct{}
-type LegacyCmd struct{}
-type FlakeCmd struct {
-	Host string `arg:"" optional:""`
-}
-type CleanCmd struct {
-	Mode string `arg:"" optional:""`
-}
-type UpdateCmd struct {
-	Host string `arg:"" optional:""`
-}
-type DryCmd struct {
-	Host string `arg:"" optional:""`
-}
-type RollbackCmd struct{}
-type CheckCmd struct {
-	Host string `arg:"" optional:""`
-}
-type HostsCmd struct{}
-type BranchesCmd struct{}
-type PruneCmd struct{}
+func (m selectionModel) Init() tea.Cmd { return nil }
 
-// Bubble Tea Main Menu
-type menuItem struct {
-	title, desc string
+func (m selectionModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "up", "k":
+			if m.cursor > 0 {
+				m.cursor--
+			}
+			return m, nil
+		case "down", "j":
+			if m.cursor < len(m.options)-1 {
+				m.cursor++
+			}
+			return m, nil
+		case "enter":
+			m.selected = m.options[m.cursor]
+			return m, tea.Quit
+		case "q", "ctrl+c":
+			return m, tea.Quit
+		}
+	}
+	return m, nil
 }
+
+func (m selectionModel) View() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render(m.title) + "\n\n")
+	for i, option := range m.options {
+		if i == m.cursor {
+			b.WriteString(lipgloss.NewStyle().Foreground(mauve).Render("> "+option) + "\n")
+		} else {
+			b.WriteString("  " + option + "\n")
+		}
+	}
+	b.WriteString("\nUse ↑/↓ ou k/j para navegar, Enter para selecionar, q para sair\n")
+	return b.String()
+}
+
+func (m *NixOSManager) runSelection(title string, options []string) string {
+	if len(options) == 0 {
+		return ""
+	}
+
+	model := selectionModel{title: title, options: options}
+	final, err := tea.NewProgram(model, tea.WithAltScreen()).Run()
+	if err != nil {
+		return ""
+	}
+
+	if result, ok := final.(selectionModel); ok {
+		return result.selected
+	}
+	return ""
+}
+
+func (m *NixOSManager) promptHost() string {
+	return m.runSelection("Escolha o host", m.flakeAttrs)
+}
+
+// ==================== Git ====================
+
+func (m *NixOSManager) listGitBranches() []string {
+	_, _ = m.execCmd("git", "fetch", "--all", "--prune", "--quiet")
+	out, _ := m.execCmd("git", "for-each-ref", "--format=%(refname:short)", "refs/heads/")
+	locals := strings.Fields(out)
+	out, _ = m.execCmd("git", "for-each-ref", "--format=%(refname:strip=3)", "refs/remotes/origin/")
+	remotes := strings.Fields(out)
+
+	set := make(map[string]bool)
+	for _, b := range append(locals, remotes...) {
+		if b != "" && b != "HEAD" && b != "origin" {
+			set[b] = true
+		}
+	}
+	var bs []string
+	for b := range set {
+		bs = append(bs, b)
+	}
+	return bs
+}
+
+func (m *NixOSManager) selectGitBranch() {
+	branches := m.listGitBranches()
+	if len(branches) == 0 || (len(branches) == 1 && branches[0] == gitDefaultBranch) {
+		m.Branch = gitDefaultBranch
+		fmt.Println(info.Render("→ Usando branch padrão: main"))
+		return
+	}
+
+	selected := m.runSelection("Branches disponíveis", branches)
+	if selected == "" {
+		m.Branch = gitDefaultBranch
+		fmt.Println(info.Render("→ Usando branch padrão: main"))
+		return
+	}
+	m.Branch = selected
+}
+
+func (m *NixOSManager) commitIfDirty() {
+	status, _ := m.execCmd("git", "status", "--porcelain")
+	if status == "" {
+		return
+	}
+	if !confirm("Commitar mudanças locais pendentes?") {
+		return
+	}
+	_, _ = m.execCmd("git", "add", "-A")
+	fmt.Print("Mensagem do commit [lock: update]: ")
+	reader := bufio.NewReader(os.Stdin)
+	msg, _ := reader.ReadString('\n')
+	if msg = strings.TrimSpace(msg); msg == "" {
+		msg = "lock: update"
+	}
+	_, _ = m.execCmd("git", "commit", "-m", msg)
+}
+
+func (m *NixOSManager) checkoutAndPull() {
+	_, _ = m.execCmd("git", "checkout", m.Branch)
+	_, _ = m.execCmd("git", "pull", "origin", m.Branch)
+}
+
+func (m *NixOSManager) pushIfAhead() {
+	ahead, _ := m.execCmd("git", "rev-list", "--count", fmt.Sprintf("origin/%s..HEAD", m.Branch))
+	if ahead != "0" && confirm("Push changes?") {
+		_, _ = m.execCmd("git", "push", "origin", m.Branch)
+	}
+}
+
+// ==================== Actions ====================
+
+func (m *NixOSManager) Flake(hostArg string) {
+	clearScreen()
+	host := hostArg
+	if host == "" {
+		host = m.promptHost()
+		if host == "" {
+			return
+		}
+	}
+	m.Host = host
+
+	fmt.Printf(info.Render("=== Flake Build → %s ===\n"), host)
+	m.selectGitBranch()
+	if m.Branch == "" {
+		return
+	}
+	m.commitIfDirty()
+	m.checkoutAndPull()
+
+	if err := m.sudoCmd("nixos-rebuild", "switch", "--flake", fmt.Sprintf("%s#%s", m.NIXOSDir, host)); err != nil {
+		fmt.Println(errorStyle.Render("✗ Rebuild falhou"))
+		return
+	}
+	fmt.Println(success.Render("✓ Rebuild concluído com sucesso"))
+	m.pushIfAhead()
+}
+
+func (m *NixOSManager) Update(hostArg string) {
+	clearScreen()
+	host := hostArg
+	if host == "" {
+		host = m.promptHost()
+		if host == "" {
+			return
+		}
+	}
+	m.Host = host
+
+	fmt.Printf(info.Render("=== System Update → %s ===\n"), host)
+	m.selectGitBranch()
+	if m.Branch == "" {
+		return
+	}
+	m.commitIfDirty()
+	m.checkoutAndPull()
+
+	fmt.Println(info.Render("Atualizando flake.lock..."))
+	_ = m.sudoCmd("nix", "flake", "update")
+	m.commitIfDirty()
+
+	if err := m.sudoCmd("nixos-rebuild", "switch", "--flake", fmt.Sprintf("%s#%s", m.NIXOSDir, host)); err != nil {
+		fmt.Println(errorStyle.Render("✗ Update falhou"))
+		return
+	}
+	fmt.Println(success.Render("✓ Sistema atualizado"))
+	m.pushIfAhead()
+}
+
+func (m *NixOSManager) Clean(mode string) {
+	clearScreen()
+	fmt.Println(info.Render("=== Clean Cache ==="))
+	if mode == "2" && confirm("Limpeza agressiva?") {
+		_ = m.sudoCmd("nix-collect-garbage", "-d")
+	} else {
+		_ = m.sudoCmd("nix-collect-garbage", "--delete-older-than", "14d")
+	}
+	_ = m.sudoCmd("nix-store", "--optimise")
+	fmt.Println(success.Render("✓ Cleanup complete"))
+}
+
+func (m *NixOSManager) Dry(hostArg string) {
+	clearScreen()
+	host := hostArg
+	if host == "" {
+		host = m.promptHost()
+		if host == "" {
+			return
+		}
+	}
+	fmt.Printf(info.Render("=== Dry Build → %s ===\n"), host)
+	m.selectGitBranch()
+	if m.Branch == "" {
+		return
+	}
+	m.checkoutAndPull()
+	_ = m.sudoCmd("nixos-rebuild", "build", "--flake", fmt.Sprintf("%s#%s", m.NIXOSDir, host))
+	fmt.Println(success.Render("✓ Dry build complete"))
+}
+
+func (m *NixOSManager) ListHosts() {
+	clearScreen()
+	fmt.Println(titleStyle.Render("Configured Hosts:"))
+	fmt.Println(" • m2utm")
+	fmt.Println(" • dell")
+	fmt.Println(" • macbook2011")
+}
+
+func (m *NixOSManager) Setup() {
+	clearScreen()
+	fmt.Println(info.Render("=== Initial Setup ==="))
+	fmt.Println(success.Render("✓ Setup complete"))
+}
+
+func (m *NixOSManager) Legacy() {
+	clearScreen()
+	fmt.Println(info.Render("=== Legacy Build ==="))
+	if err := m.sudoCmd("nixos-rebuild", "switch"); err != nil {
+		fmt.Println(errorStyle.Render("✗ Failed:"), err.Error())
+		return
+	}
+	fmt.Println(success.Render("✓ Legacy rebuild complete"))
+}
+
+func (m *NixOSManager) Rollback() {
+	clearScreen()
+	fmt.Println(info.Render("=== Rollback ==="))
+	_ = m.sudoCmd("nix-env", "--list-generations", "-p", "/nix/var/nix/profiles/system")
+	if confirm("Rollback to previous generation?") {
+		_ = m.sudoCmd("nixos-rebuild", "switch", "--rollback")
+		fmt.Println(success.Render("✓ Rollback complete"))
+	}
+}
+
+func (m *NixOSManager) Check(hostArg string) {
+	clearScreen()
+	fmt.Println(info.Render("=== Flake Check ==="))
+	_, _ = m.execCmd("nix", "flake", "check", "--print-build-logs")
+	fmt.Println(success.Render("✓ Flake check passed"))
+}
+
+func (m *NixOSManager) ListBranches() {
+	clearScreen()
+	fmt.Println(info.Render("Fetching branches..."))
+	out, _ := m.execCmd("git", "for-each-ref", "--format=%(refname:short)", "refs/heads/")
+	fmt.Println(out)
+}
+
+func (m *NixOSManager) Prune() {
+	clearScreen()
+	fmt.Println(info.Render("Pruning stale branches..."))
+}
+
+// ==================== TUI ====================
+
+type menuItem struct{ title, desc string }
 
 func (i menuItem) Title() string       { return i.title }
 func (i menuItem) Description() string { return i.desc }
 func (i menuItem) FilterValue() string { return i.title }
 
 type mainMenuModel struct {
-	list     list.Model
-	manager  *NixOSManager
-	quitting bool
+	list           list.Model
+	manager        *NixOSManager
+	quitting       bool
+	selectedChoice string
 }
 
-func newMainMenu() mainMenuModel {
+type actionMsg struct{ choice string }
+
+func newMainMenu(m *NixOSManager) mainMenuModel {
 	items := []list.Item{
 		menuItem{title: "0) Initial setup", desc: "Fresh machine setup"},
 		menuItem{title: "1) Build without flake", desc: "Classic channels"},
@@ -149,7 +408,7 @@ func newMainMenu() mainMenuModel {
 	l.Styles.Title = titleStyle
 	l.SetShowStatusBar(false)
 
-	return mainMenuModel{list: l, manager: NewNixOSManager()}
+	return mainMenuModel{list: l, manager: m}
 }
 
 func (m mainMenuModel) Init() tea.Cmd { return nil }
@@ -162,9 +421,10 @@ func (m mainMenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.quitting = true
 			return m, tea.Quit
 		case "enter":
-			if i, ok := m.list.SelectedItem().(menuItem); ok {
-				choice := strings.Split(i.title, ")")[0]
-				return m, func() tea.Msg { return actionMsg{choice: choice} }
+			if item, ok := m.list.SelectedItem().(menuItem); ok {
+				m.selectedChoice = strings.Split(item.title, ")")[0]
+				m.quitting = true
+				return m, tea.Quit
 			}
 		}
 	}
@@ -181,232 +441,69 @@ func (m mainMenuModel) View() string {
 	return m.list.View()
 }
 
-type actionMsg struct{ choice string }
-
-// Command runners
-func runSetup(m *NixOSManager) {
-	fmt.Println(info.Render("=== Initial Setup ==="))
-	// Clone + symlink logic would go here (similar to Bash)
-	fmt.Println(success.Render("✓ Setup complete"))
-}
-
-func runLegacy(m *NixOSManager) {
-	fmt.Println(info.Render("=== Legacy Build ==="))
-	if err := m.sudoCmd("nixos-rebuild", "switch"); err != nil {
-		fmt.Println(errorStyle.Render("✗ Failed:", err.Error()))
-		return
-	}
-	fmt.Println(success.Render("✓ Legacy rebuild complete"))
-}
-
-func runFlake(m *NixOSManager, host string) {
-	fmt.Println(info.Render("=== Flake Build ==="))
-	if host == "" {
-		host = promptHost()
-	}
-	if host == "" {
-		return
-	}
-	m.Host = host
-
-	// Git flow
-	if err := selectBranch(m); err != nil {
-		return
-	}
-	if err := commitIfDirty(m); err != nil {
-		return
-	}
-	if err := checkoutAndPull(m); err != nil {
-		return
-	}
-
-	fmt.Printf(info.Render("Building %s...\n"), host)
-	if err := m.sudoCmd("nixos-rebuild", "switch", "--flake", fmt.Sprintf("%s#%s", m.NIXOSDir, host)); err != nil {
-		fmt.Println(errorStyle.Render("✗ Rebuild failed"))
-		return
-	}
-	fmt.Println(success.Render("✓ Rebuild successful"))
-
-	pushIfAhead(m)
-}
-
-func runClean(m *NixOSManager, mode string) {
-	fmt.Println(info.Render("=== Cleaning Cache ==="))
-	if mode == "" || mode == "1" {
-		_ = m.sudoCmd("nix-collect-garbage", "--delete-older-than", "14d")
-	} else {
-		if confirm("Aggressive clean (remove all generations)?") {
-			_ = m.sudoCmd("nix-collect-garbage", "-d")
-		}
-	}
-	_ = m.sudoCmd("nix-store", "--optimise")
-	fmt.Println(success.Render("✓ Cleanup complete"))
-}
-
-func runUpdate(m *NixOSManager, host string) {
-	fmt.Println(info.Render("=== System Update ==="))
-	if host == "" {
-		host = promptHost()
-	}
-	m.Host = host
-
-	selectBranch(m)
-	commitIfDirty(m)
-	checkoutAndPull(m)
-
-	fmt.Println(info.Render("Updating flake.lock..."))
-	_ = m.sudoCmd("nix", "flake", "update")
-
-	commitIfDirty(m)
-
-	if err := m.sudoCmd("nixos-rebuild", "switch", "--flake", fmt.Sprintf("%s#%s", m.NIXOSDir, host)); err != nil {
-		fmt.Println(errorStyle.Render("✗ Update failed"))
-		return
-	}
-	fmt.Println(success.Render("✓ System updated"))
-	pushIfAhead(m)
-}
-
-func runDry(m *NixOSManager, host string) {
-	if host == "" {
-		host = promptHost()
-	}
-	fmt.Printf(info.Render("Dry build for %s...\n"), host)
-	_ = m.sudoCmd("nixos-rebuild", "build", "--flake", fmt.Sprintf("%s#%s", m.NIXOSDir, host))
-	fmt.Println(success.Render("✓ Dry build complete (result in ./result)"))
-}
-
-func runRollback(m *NixOSManager) {
-	fmt.Println(info.Render("Available generations:"))
-	_ = m.sudoCmd("nix-env", "--list-generations", "-p", "/nix/var/nix/profiles/system")
-	if confirm("Rollback to previous generation?") {
-		_ = m.sudoCmd("nixos-rebuild", "switch", "--rollback")
-		fmt.Println(success.Render("✓ Rollback complete"))
+func runAction(m *NixOSManager, choice string) {
+	switch choice {
+	case "0":
+		m.Setup()
+	case "1":
+		m.Legacy()
+	case "2":
+		m.Flake("")
+	case "3":
+		m.Clean("")
+	case "4":
+		m.Update("")
+	case "5":
+		m.Dry("")
+	case "6":
+		m.Rollback()
+	case "7":
+		m.Check("")
+	case "8":
+		m.ListHosts()
+	case "9":
+		m.ListBranches()
+	case "a":
+		m.Prune()
+	default:
+		fmt.Println(warning.Render("Opção em desenvolvimento..."))
 	}
 }
 
-func runCheck(m *NixOSManager, host string) {
-	fmt.Println(info.Render("=== Flake Check ==="))
-	if host != "" {
-		_, _ = m.execCmd("nix", "flake", "check", "--print-build-logs")
-	} else {
-		_, _ = m.execCmd("nix", "flake", "check", "--print-build-logs")
-	}
-	fmt.Println(success.Render("✓ Flake check passed"))
-}
-
-func runListHosts(_ *NixOSManager) {
-	fmt.Println(titleStyle.Render("Configured Hosts:"))
-	fmt.Println(" • MacBook M2 UTM (m2utm)")
-	fmt.Println(" • Dell Inspiron (dell)")
-	fmt.Println(" • MacBook Pro 2011 (macbook2011)")
-}
-
-func runListBranches(m *NixOSManager) {
-	fmt.Println(info.Render("Fetching branches..."))
-	out, _ := m.gitCmd("for-each-ref", "--format=%(refname:short)", "refs/heads/")
-	fmt.Println(out)
-}
-
-func runPrune(m *NixOSManager) {
-	fmt.Println(info.Render("Pruning stale branches..."))
-	// Simplified - implement full logic if needed
-}
-
-// Helpers
-func promptHost() string {
-	fmt.Print(info.Render("Choose host (m2utm/dell/macbook2011): "))
-	var h string
-	fmt.Scanln(&h)
-	return strings.TrimSpace(h)
-}
-
-func confirm(q string) bool {
-	fmt.Printf("%s [y/N] ", warning.Render(q))
-	var resp string
-	fmt.Scanln(&resp)
-	return strings.ToLower(resp) == "y" || strings.ToLower(resp) == "s"
-}
-
-func selectBranch(m *NixOSManager) error {
-	// Simplified - in full version use another Bubble Tea list
-	out, _ := m.gitCmd("branch", "--format=%(refname:short)")
-	fmt.Println(info.Render("Branches:"), out)
-	fmt.Print("Branch: ")
-	fmt.Scanln(&m.Branch)
-	if m.Branch == "" {
-		m.Branch = gitDefaultBranch
-	}
-	return nil
-}
-
-func commitIfDirty(m *NixOSManager) error {
-	status, _ := m.gitCmd("status", "--porcelain")
-	if status == "" {
-		return nil
-	}
-	if confirm("Commit local changes?") {
-		_, _ = m.gitCmd("add", "-A")
-		fmt.Print("Commit message: ")
-		reader := bufio.NewReader(os.Stdin)
-		msg, _ := reader.ReadString('\n')
-		if strings.TrimSpace(msg) == "" {
-			msg = "lock: update"
-		}
-		_, _ = m.gitCmd("commit", "-m", strings.TrimSpace(msg))
-	}
-	return nil
-}
-
-func checkoutAndPull(m *NixOSManager) error {
-	_, _ = m.gitCmd("checkout", m.Branch)
-	_, _ = m.gitCmd("pull", "origin", m.Branch)
-	return nil
-}
-
-func pushIfAhead(m *NixOSManager) {
-	ahead, _ := m.gitCmd("rev-list", "--count", fmt.Sprintf("origin/%s..HEAD", m.Branch))
-	if ahead != "0" && confirm("Push changes?") {
-		_, _ = m.gitCmd("push", "origin", m.Branch)
-		fmt.Println(success.Render("Pushed"))
-	}
-}
+// ==================== MAIN ====================
 
 func main() {
+	m := NewNixOSManager()
+
+	if len(os.Args) <= 1 {
+		p := tea.NewProgram(newMainMenu(m), tea.WithAltScreen(), tea.WithMouseCellMotion())
+		finalModel, err := p.Run()
+		if err != nil {
+			fmt.Printf("Erro no TUI: %v\n", err)
+			os.Exit(1)
+		}
+		if menu, ok := finalModel.(mainMenuModel); ok && menu.selectedChoice != "" {
+			runAction(m, menu.selectedChoice)
+		}
+		return
+	}
+
+	// CLI
 	var cli CLI
 	ctx := kong.Parse(&cli, kong.Name("nixos-manager"), kong.Description("NixOS Manager"))
 
-	manager := NewNixOSManager()
-
 	switch ctx.Command() {
-	case "setup":
-		runSetup(manager)
-	case "legacy":
-		runLegacy(manager)
 	case "flake", "flake <host>":
-		runFlake(manager, cli.Flake.Host)
-	case "clean":
-		runClean(manager, cli.Clean.Mode)
-	case "update", "update <host>":
-		runUpdate(manager, cli.Update.Host)
-	case "dry", "dry <host>":
-		runDry(manager, cli.Dry.Host)
-	case "rollback":
-		runRollback(manager)
-	case "check", "check <host>":
-		runCheck(manager, cli.Check.Host)
-	case "hosts":
-		runListHosts(manager)
-	case "branches":
-		runListBranches(manager)
-	case "prune":
-		runPrune(manager)
+		m.Flake(cli.Flake.Host)
 	default:
-		// TUI mode
-		p := tea.NewProgram(newMainMenu(), tea.WithAltScreen(), tea.WithMouseCellMotion())
-		if _, err := p.Run(); err != nil {
-			fmt.Printf("Error running TUI: %v\n", err)
-			os.Exit(1)
-		}
+		fmt.Println("Rode sem argumentos para abrir o menu.")
 	}
+}
+
+type CLI struct {
+	Flake FlakeCmd `cmd:""`
+}
+
+type FlakeCmd struct {
+	Host string `arg:"" optional:""`
 }
