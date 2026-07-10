@@ -10,8 +10,8 @@ import (
 	"strings"
 
 	"github.com/alecthomas/kong"
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/bubbles/list"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -94,12 +94,22 @@ type CLI struct {
 
 type SetupCmd struct{}
 type LegacyCmd struct{}
-type FlakeCmd struct{ Host string `arg:"" optional:""` }
-type CleanCmd struct{ Mode string `arg:"" optional:""` }
-type UpdateCmd struct{ Host string `arg:"" optional:""` }
-type DryCmd struct{ Host string `arg:"" optional:""` }
+type FlakeCmd struct {
+	Host string `arg:"" optional:""`
+}
+type CleanCmd struct {
+	Mode string `arg:"" optional:""`
+}
+type UpdateCmd struct {
+	Host string `arg:"" optional:""`
+}
+type DryCmd struct {
+	Host string `arg:"" optional:""`
+}
 type RollbackCmd struct{}
-type CheckCmd struct{ Host string `arg:"" optional:""` }
+type CheckCmd struct {
+	Host string `arg:"" optional:""`
+}
 type HostsCmd struct{}
 type BranchesCmd struct{}
 type PruneCmd struct{}
@@ -361,8 +371,6 @@ func pushIfAhead(m *NixOSManager) {
 		fmt.Println(success.Render("Pushed"))
 	}
 }
-
-type actionMsg struct{ choice string }
 
 func main() {
 	var cli CLI
