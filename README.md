@@ -1,5 +1,5 @@
 <p align="center">
-  <img width="256" height="256" src="./assets/tms-logo.png" />
+  <img width="256" height="256" src="./assets/nixosmanager-logo.png" />
 </p>
 <h1 align="center">nixosmanager, NixOS manager CLI</h1>
 
